@@ -831,6 +831,7 @@ class MainActivity :
         val isConnectionsRoute = currentRootRoute == Screen.Connections.route
         val isGroupsRoute = currentRootRoute == Screen.Groups.route
         val isLogRoute = currentRootRoute == Screen.Log.route
+        val isUSBIPRoute = currentRoute == Screen.Tools.route || currentRoute?.startsWith("tools/usbip") == true
 
         val isSubScreen = isSettingsSubScreen || isToolsSubScreen || isConnectionsDetail || isProfileRoute
         // Get LogViewModel instance if we're on the Log screen
@@ -872,12 +873,10 @@ class MainActivity :
         val taildropSendSessions by TaildropSendManager.sessions.collectAsState()
         val taildropFailedCount = taildropSendSessions.count { it.errorMessage != null }
 
-        val usbIPStatusViewModel: USBIPStatusViewModel? =
-            if (isToolsRoute) {
-                viewModel()
-            } else {
-                null
-            }
+        val usbIPStatusViewModel: USBIPStatusViewModel = viewModel()
+        LaunchedEffect(usbIPStatusViewModel, isUSBIPRoute, currentServiceStatus) {
+            usbIPStatusViewModel.updateRouteState(isUSBIPRoute, currentServiceStatus)
+        }
 
         val openConnectStatusViewModel: OpenConnectStatusViewModel? =
             if (isToolsRoute) {
@@ -893,16 +892,21 @@ class MainActivity :
                 null
             }
 
+        DisposableEffect(openConnectStatusViewModel, openVPNStatusViewModel) {
+            onDispose {
+                openConnectStatusViewModel?.cancel()
+                openVPNStatusViewModel?.cancel()
+            }
+        }
+
         val statusTargetActive = remoteServer != null || currentServiceStatus == Status.Started
         val subscribeStatus = {
             tailscaleStatusViewModel.subscribe()
-            usbIPStatusViewModel?.subscribe()
             openConnectStatusViewModel?.subscribe()
             openVPNStatusViewModel?.subscribe()
         }
         val cancelStatus = {
             tailscaleStatusViewModel.cancel()
-            usbIPStatusViewModel?.cancel()
             openConnectStatusViewModel?.cancel()
             openVPNStatusViewModel?.cancel()
         }
@@ -914,7 +918,6 @@ class MainActivity :
         }
         LaunchedEffect(
             statusTargetActive,
-            usbIPStatusViewModel,
             openConnectStatusViewModel,
             openVPNStatusViewModel,
         ) {
