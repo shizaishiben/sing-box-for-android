@@ -42,8 +42,7 @@ class VPNStatusViewModel : BaseViewModel<VPNStatusState, Nothing>() {
 
             override fun onError(message: String) {
                 viewModelScope.launch {
-                    if (!subscription.isCurrent(token)) return@launch
-                    subscription.discard(token)
+                    if (!subscription.discard(token)) return@launch
                     updateState { VPNStatusState() }
                     sendErrorMessage(message)
                 }

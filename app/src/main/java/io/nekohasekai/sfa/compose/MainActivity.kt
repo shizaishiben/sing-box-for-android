@@ -825,6 +825,7 @@ class MainActivity :
         val isConnectionsRoute = currentRootRoute == Screen.Connections.route
         val isGroupsRoute = currentRootRoute == Screen.Groups.route
         val isLogRoute = currentRootRoute == Screen.Log.route
+        val isUSBIPRoute = currentRoute == Screen.Tools.route || currentRoute?.startsWith("tools/usbip") == true
 
         val isSubScreen = isSettingsSubScreen || isToolsSubScreen || isConnectionsDetail || isProfileRoute
         // Get LogViewModel instance if we're on the Log screen
@@ -870,7 +871,10 @@ class MainActivity :
                 session.errorMessage != null && runningEndpoints.any { it.endpointTag == session.endpointTag }
             }
 
-        val usbIPStatusViewModel: USBIPStatusViewModel? = if (isToolsRoute) viewModel() else null
+        val usbIPStatusViewModel: USBIPStatusViewModel = viewModel()
+        LaunchedEffect(usbIPStatusViewModel, isUSBIPRoute, currentServiceStatus) {
+            usbIPStatusViewModel.updateRouteState(isUSBIPRoute, currentServiceStatus)
+        }
         val vpnStatusViewModel: VPNStatusViewModel? = if (isToolsRoute) viewModel() else null
 
         if (isRemote || currentServiceStatus == Status.Started) {
@@ -878,11 +882,9 @@ class MainActivity :
                 tailscaleStatusViewModel.subscribe()
                 onDispose { tailscaleStatusViewModel.cancel() }
             }
-            DisposableEffect(remoteServer?.id, usbIPStatusViewModel, vpnStatusViewModel) {
-                usbIPStatusViewModel?.subscribe()
+            DisposableEffect(remoteServer?.id, vpnStatusViewModel) {
                 vpnStatusViewModel?.subscribe()
                 onDispose {
-                    usbIPStatusViewModel?.cancel()
                     vpnStatusViewModel?.cancel()
                 }
             }

@@ -127,15 +127,14 @@ class TaildropViewModel : BaseViewModel<TaildropInboxState, Nothing>() {
                                     val files = convertFiles(inbox)
                                     val receiving = convertReceiving(inbox)
                                     viewModelScope.launch {
-                                        if (!currentState.isSubscribed) return@launch
+                                        if (!subscription.isCurrent(token) || !currentState.isSubscribed) return@launch
                                         updateState { copy(files = files, receiving = receiving, hasUpdate = true) }
                                     }
                                 }
 
                                 override fun onError(message: String) {
-                                    subscription.discard(token)
                                     viewModelScope.launch {
-                                        if (!currentState.isSubscribed) return@launch
+                                        if (!subscription.discard(token)) return@launch
                                         subscribedTag = null
                                         updateState { TaildropInboxState(hasUpdate = true) }
                                         sendErrorMessage(message)
@@ -148,6 +147,7 @@ class TaildropViewModel : BaseViewModel<TaildropInboxState, Nothing>() {
                 subscription.store(token, session)
             } catch (e: Exception) {
                 viewModelScope.launch {
+                    if (!subscription.discard(token)) return@launch
                     subscribedTag = null
                     updateState { TaildropInboxState(hasUpdate = true) }
                     sendErrorMessage(e.message ?: e.toString())

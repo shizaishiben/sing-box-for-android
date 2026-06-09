@@ -74,8 +74,7 @@ class NetBirdStatusViewModel(savedStateHandle: SavedStateHandle) : BaseViewModel
 
             override fun onError(message: String) {
                 viewModelScope.launch {
-                    if (!subscription.isCurrent(token)) return@launch
-                    subscription.discard(token)
+                    if (!subscription.discard(token)) return@launch
                     updateState { NetBirdStatusState(subscriptionError = message) }
                 }
             }

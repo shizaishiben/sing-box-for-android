@@ -41,8 +41,7 @@ class NetBirdPingViewModel : BaseViewModel<NetBirdPingState, Nothing>() {
 
             override fun onError(message: String) {
                 viewModelScope.launch {
-                    if (!ping.isCurrent(token)) return@launch
-                    ping.discard(token)
+                    if (!ping.discard(token)) return@launch
                     updateState { copy(isRunning = false, error = message) }
                 }
             }
@@ -53,10 +52,9 @@ class NetBirdPingViewModel : BaseViewModel<NetBirdPingState, Nothing>() {
                 ping.store(token, session)
             } catch (e: Exception) {
                 viewModelScope.launch {
-                    if (ping.isCurrent(token)) {
-                        stop()
-                        sendError(e)
-                    }
+                    if (!ping.discard(token)) return@launch
+                    updateState { copy(isRunning = false) }
+                    sendError(e)
                 }
             }
         }
