@@ -7,9 +7,8 @@ import io.nekohasekai.libbox.OpenVPNStatusSubscription
 import io.nekohasekai.libbox.OpenVPNStatusUpdate
 import io.nekohasekai.sfa.compose.base.BaseViewModel
 import io.nekohasekai.sfa.utils.CommandTarget
-import kotlinx.coroutines.DelicateCoroutinesApi
+import io.nekohasekai.sfa.utils.StreamSubscription
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.GlobalScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -55,15 +54,13 @@ class OpenVPNStatusViewModel : BaseViewModel<OpenVPNStatusState, Nothing>() {
         private const val MIN_API_VERSION_OPENVPN = 3
     }
 
-    private var subscription: OpenVPNStatusSubscription? = null
-
-    private var subscriptionGeneration = 0L
+    private val subscription = StreamSubscription<OpenVPNStatusSubscription> { it.close() }
 
     override fun createInitialState() = OpenVPNStatusState()
 
     fun subscribe() {
         if (currentState.isSubscribed) return
-        val generation = ++subscriptionGeneration
+        val token = subscription.open()
         updateState { copy(isSubscribed = true) }
 
         viewModelScope.launch(Dispatchers.IO) {
@@ -71,59 +68,43 @@ class OpenVPNStatusViewModel : BaseViewModel<OpenVPNStatusState, Nothing>() {
                 val client = CommandTarget.standaloneClient()
                 if (client.getAPIVersion() < MIN_API_VERSION_OPENVPN) {
                     viewModelScope.launch {
-                        if (!isCurrentSubscription(generation)) return@launch
+                        if (!subscription.discard(token)) return@launch
                         updateState { copy(endpoints = emptyList(), isSubscribed = false) }
-                        subscription = null
                     }
                     return@launch
                 }
-                subscription =
+                val newSubscription =
                     client.subscribeOpenVPNStatus(
                         object : OpenVPNStatusHandler {
                             override fun onStatusUpdate(status: OpenVPNStatusUpdate) {
                                 val endpoints = convertUpdate(status)
                                 viewModelScope.launch {
-                                    if (!isCurrentSubscription(generation)) return@launch
+                                    if (!subscription.isCurrent(token) || !currentState.isSubscribed) return@launch
                                     updateState { copy(endpoints = endpoints) }
                                 }
                             }
 
                             override fun onError(message: String) {
                                 viewModelScope.launch {
-                                    if (!isCurrentSubscription(generation)) return@launch
+                                    if (!subscription.discard(token)) return@launch
                                     updateState { copy(endpoints = emptyList(), isSubscribed = false) }
-                                    subscription = null
                                     sendErrorMessage(message)
                                 }
                             }
                         },
                     )
+                subscription.store(token, newSubscription)
             } catch (_: Exception) {
                 viewModelScope.launch {
-                    if (!isCurrentSubscription(generation)) return@launch
+                    if (!subscription.discard(token)) return@launch
                     updateState { copy(endpoints = emptyList(), isSubscribed = false) }
-                    subscription = null
                 }
             }
         }
     }
 
-    private fun isCurrentSubscription(generation: Long): Boolean = subscriptionGeneration == generation && currentState.isSubscribed
-
-    @OptIn(DelicateCoroutinesApi::class)
-    private fun closeSubscription() {
-        val currentSubscription = subscription ?: return
-        subscription = null
-        GlobalScope.launch(Dispatchers.IO) {
-            runCatching {
-                currentSubscription.close()
-            }
-        }
-    }
-
     fun cancel() {
-        subscriptionGeneration++
-        closeSubscription()
+        subscription.close()
         updateState { copy(endpoints = emptyList(), isSubscribed = false) }
     }
 
