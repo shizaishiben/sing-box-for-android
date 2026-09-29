@@ -79,8 +79,11 @@ class Application : Application() {
             Settings.dataStore.initialize()
             HookStatusClient.register(this@Application)
             PrivilegeSettingsClient.register(this@Application)
-            PackageQueryManager.registerListeners()
             HookModuleUpdateNotifier.sync(this@Application)
+        }
+        launchStartupTask("register package query listeners") {
+            Settings.dataStore.initialize()
+            PackageQueryManager.registerListeners()
         }
         launchStartupTask("configure profile updates") {
             Settings.dataStore.initialize()
