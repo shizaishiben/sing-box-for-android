@@ -152,6 +152,7 @@ import io.nekohasekai.sfa.ktx.launchCustomTab
 import io.nekohasekai.sfa.update.UpdateState
 import io.nekohasekai.sfa.utils.RemoteControlManager
 import io.nekohasekai.sfa.vendor.Vendor
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -390,10 +391,21 @@ class MainActivity :
                 }
             }
             val intent = Intent(Application.application, Settings.serviceClass())
-            withContext(Dispatchers.Main) {
-                ContextCompat.startForegroundService(this@MainActivity, intent)
-            }
-            Settings.startedByUser = true
+            startForegroundServiceOrAlert(
+                start = {
+                    withContext(Dispatchers.Main) {
+                        ContextCompat.startForegroundService(this@MainActivity, intent)
+                    }
+                },
+                onStarted = {
+                    Settings.startedByUser = true
+                },
+                onFailure = { message ->
+                    withContext(Dispatchers.Main) {
+                        onServiceAlert(Alert.StartService, message)
+                    }
+                },
+            )
         }
     }
 
@@ -1696,5 +1708,24 @@ class MainActivity :
                 }
             },
         )
+    }
+
+    companion object {
+        internal suspend fun startForegroundServiceOrAlert(
+            start: suspend () -> Unit,
+            onStarted: suspend () -> Unit,
+            onFailure: suspend (String?) -> Unit,
+        ): Boolean {
+            try {
+                start()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                onFailure(e.message ?: e.toString())
+                return false
+            }
+            onStarted()
+            return true
+        }
     }
 }
