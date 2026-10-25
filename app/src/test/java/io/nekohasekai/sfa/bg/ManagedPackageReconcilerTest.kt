@@ -51,6 +51,7 @@ class ManagedPackageReconcilerTest {
             updateSingle = {
                 singleScans++
                 savedList = savedList + "broadcast.app"
+                true
             },
         )
         assertEquals(1, fullScans)
@@ -72,7 +73,10 @@ class ManagedPackageReconcilerTest {
                 setOf("offline.installed.app", "broadcast.app")
             },
             saveList = { savedList = it },
-            updateSingle = { singleScans++ },
+            updateSingle = {
+                singleScans++
+                true
+            },
         )
         assertEquals(1, fullScans)
         assertEquals(0, singleScans)
@@ -85,7 +89,10 @@ class ManagedPackageReconcilerTest {
                 emptySet()
             },
             saveList = { savedList = it },
-            updateSingle = { singleScans++ },
+            updateSingle = {
+                singleScans++
+                true
+            },
         )
         assertEquals(1, fullScans)
         assertEquals(1, singleScans)
@@ -171,6 +178,7 @@ class ManagedPackageReconcilerTest {
             updateSingle = {
                 singleScans++
                 savedList = savedList + "new.china.app"
+                true
             },
         )
         assertEquals(2, fullScans)
@@ -211,6 +219,7 @@ class ManagedPackageReconcilerTest {
             updateSingle = {
                 singleScans++
                 savedList = savedList - "removed.china.app"
+                true
             },
             onScanError = { scanErrors++ },
         )
@@ -229,7 +238,10 @@ class ManagedPackageReconcilerTest {
                     throw CancellationException("cancelled")
                 },
                 saveList = { savedList = it },
-                updateSingle = { singleScans++ },
+                updateSingle = {
+                    singleScans++
+                    true
+                },
                 onScanError = { scanErrors++ },
             )
         } catch (_: CancellationException) {
@@ -253,5 +265,159 @@ class ManagedPackageReconcilerTest {
         )
         assertEquals(3, fullScans)
         assertEquals(setOf("existing.china.app", "offline.china.app"), savedList)
+    }
+
+    @Test
+    fun unresolvedSinglePackageUpdatePreservesEntryAndSchedulesReconciliation() = runBlocking {
+        val reconciler = ManagedPackageReconciler()
+        var fullScans = 0
+        var singleScans = 0
+        var savedList = setOf("existing.china.app")
+
+        assertTrue(
+            reconciler.reconcileIfNeeded(
+                isEnabled = { true },
+                scanAll = {
+                    fullScans++
+                    setOf("existing.china.app")
+                },
+                saveList = { savedList = it },
+            ),
+        )
+        assertEquals(1, fullScans)
+
+        reconciler.updatePackage(
+            isEnabled = { true },
+            scanAll = {
+                fullScans++
+                emptySet()
+            },
+            saveList = { savedList = it },
+            updateSingle = {
+                singleScans++
+                val (newList, resolved) = resolveSinglePackageUpdate(
+                    managedList = savedList,
+                    packageName = "existing.china.app",
+                    removed = false,
+                    scanPackage = { SinglePackageScanOutcome.UNAVAILABLE },
+                )
+                savedList = newList
+                resolved
+            },
+        )
+        assertEquals(1, fullScans)
+        assertEquals(1, singleScans)
+        assertEquals(setOf("existing.china.app"), savedList)
+
+        assertTrue(
+            reconciler.reconcileIfNeeded(
+                isEnabled = { true },
+                scanAll = {
+                    fullScans++
+                    setOf("existing.china.app", "resumed.china.app")
+                },
+                saveList = { savedList = it },
+            ),
+        )
+        assertEquals(2, fullScans)
+        assertEquals(setOf("existing.china.app", "resumed.china.app"), savedList)
+    }
+
+    @Test
+    fun singlePackageUpdateRemovesOnUninstallAndClassifiesFallback() {
+        val initial = setOf("existing.china.app", "other.china.app")
+
+        var scanCalled = false
+        val (afterRemove, removeResolved) = resolveSinglePackageUpdate(
+            managedList = initial,
+            packageName = "existing.china.app",
+            removed = true,
+            scanPackage = {
+                scanCalled = true
+                SinglePackageScanOutcome.CHINA_APP
+            },
+        )
+        assertFalse(scanCalled)
+        assertTrue(removeResolved)
+        assertEquals(setOf("other.china.app"), afterRemove)
+
+        val (afterAdd, addResolved) = resolveSinglePackageUpdate(
+            managedList = initial,
+            packageName = "fallback.china.app",
+            removed = false,
+            scanPackage = { SinglePackageScanOutcome.CHINA_APP },
+        )
+        assertTrue(addResolved)
+        assertEquals(setOf("existing.china.app", "other.china.app", "fallback.china.app"), afterAdd)
+
+        val (afterNotChina, notChinaResolved) = resolveSinglePackageUpdate(
+            managedList = initial,
+            packageName = "existing.china.app",
+            removed = false,
+            scanPackage = { SinglePackageScanOutcome.NOT_CHINA_APP },
+        )
+        assertTrue(notChinaResolved)
+        assertEquals(setOf("other.china.app"), afterNotChina)
+
+        val (afterUnavailable, unavailableResolved) = resolveSinglePackageUpdate(
+            managedList = initial,
+            packageName = "existing.china.app",
+            removed = false,
+            scanPackage = { SinglePackageScanOutcome.UNAVAILABLE },
+        )
+        assertFalse(unavailableResolved)
+        assertEquals(initial, afterUnavailable)
+    }
+
+    @Test
+    fun classifySinglePackageUsesPrivilegedFallbackOnlyOnDirectMiss() {
+        var fallbackCalls = 0
+        val directHit = classifySinglePackage(
+            lookupPackage = { "direct-pkg" },
+            scanPackage = { true },
+            lookupFallback = {
+                fallbackCalls++
+                "fallback-app"
+            },
+            scanFallback = { false },
+        )
+        assertEquals(SinglePackageScanOutcome.CHINA_APP, directHit)
+        assertEquals(0, fallbackCalls)
+
+        val fallbackChina = classifySinglePackage(
+            lookupPackage = { null as String? },
+            scanPackage = { false },
+            lookupFallback = {
+                fallbackCalls++
+                "fallback-app"
+            },
+            scanFallback = { it == "fallback-app" },
+        )
+        assertEquals(SinglePackageScanOutcome.CHINA_APP, fallbackChina)
+        assertEquals(1, fallbackCalls)
+
+        val fallbackNotChina = classifySinglePackage(
+            lookupPackage = { null as String? },
+            scanPackage = { true },
+            lookupFallback = {
+                fallbackCalls++
+                "other-app"
+            },
+            scanFallback = { it == "fallback-app" },
+        )
+        assertEquals(SinglePackageScanOutcome.NOT_CHINA_APP, fallbackNotChina)
+        assertEquals(2, fallbackCalls)
+
+        val bothMiss = classifySinglePackage(
+            lookupPackage = { null as String? },
+            scanPackage = { true },
+            lookupFallback = {
+                fallbackCalls++
+                null as String?
+            },
+            scanFallback = { true },
+        )
+        assertEquals(SinglePackageScanOutcome.UNAVAILABLE, bothMiss)
+        assertEquals(3, fallbackCalls)
     }
 }

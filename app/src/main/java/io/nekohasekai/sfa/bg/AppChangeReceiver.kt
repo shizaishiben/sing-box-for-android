@@ -21,6 +21,50 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
+internal enum class SinglePackageScanOutcome {
+    CHINA_APP,
+    NOT_CHINA_APP,
+    UNAVAILABLE,
+}
+
+internal fun <P, A> classifySinglePackage(
+    lookupPackage: () -> P?,
+    scanPackage: (P) -> Boolean,
+    lookupFallback: () -> A?,
+    scanFallback: (A) -> Boolean,
+): SinglePackageScanOutcome {
+    val packageInfo = lookupPackage()
+    if (packageInfo != null) {
+        return if (scanPackage(packageInfo)) {
+            SinglePackageScanOutcome.CHINA_APP
+        } else {
+            SinglePackageScanOutcome.NOT_CHINA_APP
+        }
+    }
+    val applicationInfo = lookupFallback() ?: return SinglePackageScanOutcome.UNAVAILABLE
+    return if (scanFallback(applicationInfo)) {
+        SinglePackageScanOutcome.CHINA_APP
+    } else {
+        SinglePackageScanOutcome.NOT_CHINA_APP
+    }
+}
+
+internal fun resolveSinglePackageUpdate(
+    managedList: Set<String>,
+    packageName: String,
+    removed: Boolean,
+    scanPackage: () -> SinglePackageScanOutcome,
+): Pair<Set<String>, Boolean> {
+    if (removed) {
+        return (managedList - packageName) to true
+    }
+    return when (scanPackage()) {
+        SinglePackageScanOutcome.CHINA_APP -> (managedList + packageName) to true
+        SinglePackageScanOutcome.NOT_CHINA_APP -> (managedList - packageName) to true
+        SinglePackageScanOutcome.UNAVAILABLE -> managedList to false
+    }
+}
+
 internal class ManagedPackageReconciler {
     private val access = Mutex()
     private var reconciled = false
@@ -43,7 +87,7 @@ internal class ManagedPackageReconciler {
         isEnabled: () -> Boolean,
         scanAll: suspend () -> Set<String>?,
         saveList: suspend (Set<String>) -> Unit,
-        updateSingle: suspend () -> Unit,
+        updateSingle: suspend () -> Boolean,
         onScanError: (Exception) -> Unit = {},
     ) = access.withLock {
         if (!isEnabled()) {
@@ -64,7 +108,9 @@ internal class ManagedPackageReconciler {
                 return
             }
         }
-        updateSingle()
+        if (!updateSingle()) {
+            reconciled = false
+        }
     }
 }
 
@@ -160,16 +206,31 @@ class AppChangeReceiver : BroadcastReceiver() {
         }
     }
 
-    private fun rescanPackageLocked(packageName: String, removed: Boolean) {
-        val packageInfo = if (removed) null else getPackageInfo(packageName)
-        val isChinaApp = packageInfo != null && PerAppProxyScanner.scanChinaPackage(packageInfo)
+    private fun rescanPackageLocked(packageName: String, removed: Boolean): Boolean {
         val managedList = Settings.perAppProxyManagedList
-        val newList = if (isChinaApp) managedList + packageName else managedList - packageName
+        val (newList, resolved) = resolveSinglePackageUpdate(
+            managedList = managedList,
+            packageName = packageName,
+            removed = removed,
+            scanPackage = { scanSinglePackage(packageName) },
+        )
+        if (!resolved) {
+            Log.w(TAG, "Package $packageName unavailable; preserving managed list entry and scheduling reconciliation")
+            return false
+        }
         if (newList != managedList) {
             Settings.perAppProxyManagedList = newList
         }
-        Log.d(TAG, "rescan complete, $packageName china app: $isChinaApp")
+        Log.d(TAG, "rescan complete, $packageName china app: ${packageName in newList}")
+        return true
     }
+
+    private fun scanSinglePackage(packageName: String): SinglePackageScanOutcome = classifySinglePackage(
+        lookupPackage = { getPackageInfo(packageName) },
+        scanPackage = PerAppProxyScanner::scanChinaPackage,
+        lookupFallback = { PackageQueryManager.getApplicationInfo(packageName) },
+        scanFallback = { appInfo -> PerAppProxyScanner.scanChinaPackage(packageName, appInfo) },
+    )
 
     private fun getPackageInfo(packageName: String): PackageInfo? = try {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
