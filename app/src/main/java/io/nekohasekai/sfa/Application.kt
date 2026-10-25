@@ -88,15 +88,21 @@ class Application : Application() {
         }
         launchStartupTask("clean Taildrop cache") { TaildropFiles.cleanCache() }
 
-        registerReceiver(
-            AppChangeReceiver(),
-            IntentFilter().apply {
-                addAction(Intent.ACTION_PACKAGE_ADDED)
-                addAction(Intent.ACTION_PACKAGE_REMOVED)
-                addAction(Intent.ACTION_PACKAGE_REPLACED)
-                addDataScheme("package")
-            },
-        )
+        if (Vendor.isPerAppProxyAvailable()) {
+            registerReceiver(
+                AppChangeReceiver(),
+                IntentFilter().apply {
+                    addAction(Intent.ACTION_PACKAGE_ADDED)
+                    addAction(Intent.ACTION_PACKAGE_REMOVED)
+                    addAction(Intent.ACTION_PACKAGE_REPLACED)
+                    addDataScheme("package")
+                },
+            )
+            launchStartupTask("reconcile managed per-app proxy") {
+                Settings.dataStore.initialize()
+                AppChangeReceiver.reconcileManagedListIfNeeded()
+            }
+        }
     }
 
     private fun launchStartupTask(name: String, block: suspend () -> Unit) {
