@@ -72,7 +72,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "io.reF1nd.sfa"
+        applicationId = "io.xuzhimo.sfa"
         minSdk = 24
         targetSdk = 37
         versionCode = getVersionProps("VERSION_CODE").toInt()
