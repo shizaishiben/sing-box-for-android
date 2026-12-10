@@ -62,8 +62,7 @@ class ConnectivityServiceHookHelper internal constructor(
     private lateinit var getDefaultNetworkMethod: Method
     private lateinit var isVPNMethod: Method
     private var networkMethod: Method? = null
-
-    override fun isInstalled(): Boolean = hooked.get()
+    private var networkForNetIdField: Field? = null
 
     override fun isInstalled(): Boolean = hooked.get() && allSubHooksInstalled.get()
 

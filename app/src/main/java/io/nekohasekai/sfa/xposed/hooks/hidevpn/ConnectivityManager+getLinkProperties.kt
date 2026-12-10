@@ -74,10 +74,11 @@ class HookConnectivityManagerGetLinkProperties internal constructor(
                 override fun afterHook(param: MethodHookParam) {
                     val callerUid = param.args[2] as Int
                     val lp = param.result as? LinkProperties ?: return
-                    if (!VpnSanitizer.hasVpnInterface(lp)) return
                     if (!VpnSanitizer.shouldHide(callerUid)) return
+                    val vpnInterfaceNames = helper.getVpnInterfaceNames(param.thisObject, callerUid)
+                    if (!VpnSanitizer.hasVpnInterface(lp, vpnInterfaceNames)) return
                     val underlying = helper.getUnderlyingLinkProperties(param.thisObject, callerUid)
-                    param.result = underlying ?: VpnSanitizer.sanitizeLinkProperties(lp)
+                    param.result = underlying ?: VpnSanitizer.sanitizeLinkProperties(lp, vpnInterfaceNames)
                 }
             },
         )
@@ -92,10 +93,11 @@ class HookConnectivityManagerGetLinkProperties internal constructor(
                 override fun afterHook(param: MethodHookParam) {
                     val uid = Binder.getCallingUid()
                     if (!helper.shouldHide(param.thisObject, uid)) return
+                    val network = param.args[0] as? Network ?: return
                     val lp = param.result as? LinkProperties ?: return
-                    if (!VpnSanitizer.hasVpnInterface(lp)) return
+                    if (!helper.isVpnNetwork(param.thisObject, network)) return
                     val underlying = helper.getUnderlyingLinkProperties(param.thisObject, uid)
-                    param.result = underlying ?: VpnSanitizer.sanitizeLinkProperties(lp)
+                    param.result = underlying ?: VpnSanitizer.sanitizeLinkProperties(lp, setOfNotNull(lp.interfaceName))
                 }
             },
         )
