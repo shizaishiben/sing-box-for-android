@@ -181,6 +181,8 @@ interface PlatformInterfaceWrapper : PlatformInterface {
 
     override fun underNetworkExtension(): Boolean = false
 
+    override fun underAppStore(): Boolean = false
+
     override fun includeAllNetworks(): Boolean = false
 
     override fun clearDNSCache() {
