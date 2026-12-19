@@ -106,10 +106,6 @@ class HookLogViewModel : BaseLogViewModel() {
         _uiState.update { it.copy(serviceStatus = status) }
     }
 
-    override fun togglePause() {
-        _uiState.update { it.copy(isPaused = false) }
-    }
-
     override fun requestClearLogs() {
     }
 }
