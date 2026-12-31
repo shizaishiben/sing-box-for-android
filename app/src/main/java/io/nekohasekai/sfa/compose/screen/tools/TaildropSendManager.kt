@@ -31,13 +31,40 @@ import java.io.FileInputStream
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.InputStream
+import java.util.concurrent.atomic.AtomicBoolean
 
-class TaildropSendFile(
+class TaildropSendFile private constructor(
     val name: String,
+    val size: Long,
     private val descriptor: ParcelFileDescriptor?,
-    private val text: ByteArray? = null,
+    private val text: ByteArray?,
+    private val onClose: (() -> Unit)?,
 ) {
-    val size: Long = text?.size?.toLong() ?: descriptor!!.statSize
+    constructor(
+        name: String,
+        descriptor: ParcelFileDescriptor?,
+        text: ByteArray? = null,
+    ) : this(
+        name = name,
+        size = text?.size?.toLong() ?: descriptor!!.statSize,
+        descriptor = descriptor,
+        text = text,
+        onClose = null,
+    )
+
+    internal constructor(
+        name: String,
+        size: Long,
+        onClose: () -> Unit,
+    ) : this(
+        name = name,
+        size = size,
+        descriptor = null,
+        text = null,
+        onClose = onClose,
+    )
+
+    private val closed = AtomicBoolean(false)
 
     fun open(): InputStream = if (text != null) {
         ByteArrayInputStream(text)
@@ -46,6 +73,8 @@ class TaildropSendFile(
     }
 
     fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        onClose?.let { runCatching { it() } }
         descriptor?.let { runCatching { it.close() } }
     }
 }
@@ -149,7 +178,29 @@ object TaildropSendManager {
 
     fun createTextFile(name: String, text: String): TaildropSendFile = TaildropSendFile(name, null, text.encodeToByteArray())
 
-    fun send(endpointTag: String, peerStableID: String, peerName: String, files: List<TaildropSendFile>): Long {
+    fun send(endpointTag: String, peerStableID: String, peerName: String, files: List<TaildropSendFile>): Long = sendInternal(
+        endpointTag = endpointTag,
+        peerStableID = peerStableID,
+        peerName = peerName,
+        files = files,
+        startForegroundService = {
+            ContextCompat.startForegroundService(
+                Application.application,
+                Intent(Application.application, TaildropSendService::class.java),
+            )
+        },
+        runTask = { id, holder -> runSession(id, holder, endpointTag, peerStableID, files) },
+    )
+
+    internal fun sendInternal(
+        endpointTag: String,
+        peerStableID: String,
+        peerName: String,
+        files: List<TaildropSendFile>,
+        startForegroundService: () -> Unit,
+        runTask: suspend (Long, TaildropResourceHolder<io.nekohasekai.libbox.CommandClient, TaildropSendSession>) -> Unit,
+        startJob: Boolean = true,
+    ): Long {
         if (files.isEmpty()) return -1L
         val id: Long
         val holder = TaildropResourceHolder<io.nekohasekai.libbox.CommandClient, TaildropSendSession>(
@@ -161,7 +212,14 @@ object TaildropSendManager {
             id = ++nextID
             holders[id] = holder
             job = scope.launch(start = CoroutineStart.LAZY) {
-                runSession(id, holder, endpointTag, peerStableID, files)
+                runTask(id, holder)
+            }
+            job.invokeOnCompletion {
+                scope.launch {
+                    for (file in files) {
+                        file.close()
+                    }
+                }
             }
             jobs[id] = job
         }
@@ -174,10 +232,7 @@ object TaildropSendManager {
             )
         }
         try {
-            ContextCompat.startForegroundService(
-                Application.application,
-                Intent(Application.application, TaildropSendService::class.java),
-            )
+            startForegroundService()
         } catch (e: Throwable) {
             synchronized(access) {
                 jobs.remove(id)
@@ -191,8 +246,43 @@ object TaildropSendManager {
             }
             throw e
         }
-        job.start()
+        if (startJob) {
+            job.start()
+        }
         return id
+    }
+
+    fun failActive(message: String) {
+        val activeIds: Set<Long>
+        val jobsToCancel: List<Job>
+        val holdersToClose: List<TaildropResourceHolder<io.nekohasekai.libbox.CommandClient, TaildropSendSession>>
+        synchronized(access) {
+            val activeEntries = _sessions.value.filter { !it.finished }.map { it.id }
+            activeIds = activeEntries.toSet()
+            jobsToCancel = activeEntries.mapNotNull { jobs.remove(it) }
+            holdersToClose = activeEntries.mapNotNull { holders.remove(it) }
+        }
+        if (activeIds.isNotEmpty()) {
+            _sessions.update { sessions ->
+                sessions.map { session ->
+                    if (session.id in activeIds && !session.finished) {
+                        session.copy(finished = true, errorMessage = message)
+                    } else {
+                        session
+                    }
+                }
+            }
+        }
+        for (job in jobsToCancel) {
+            job.cancel()
+        }
+        if (holdersToClose.isNotEmpty()) {
+            scope.launch {
+                for (holder in holdersToClose) {
+                    holder.close()
+                }
+            }
+        }
     }
 
     fun cancel(id: Long) {
@@ -313,22 +403,25 @@ object TaildropSendManager {
                     }
                 },
             )
-            updateSession(id) {
-                copy(finished = true, errorMessage = errorMessage)
-            }
+            markSessionFinished(id, errorMessage)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            updateSession(id) {
-                copy(
-                    finished = true,
-                    errorMessage = e.message ?: e.toString(),
-                )
-            }
+            markSessionFinished(id, e.message ?: e.toString())
         } finally {
             synchronized(access) {
                 jobs.remove(id)
                 holders.remove(id)
+            }
+        }
+    }
+
+    internal fun markSessionFinished(id: Long, errorMessage: String?) {
+        updateSession(id) {
+            if (finished) {
+                this
+            } else {
+                copy(finished = true, errorMessage = errorMessage)
             }
         }
     }

@@ -176,10 +176,13 @@ class ShareActivity :
     }
 
     private fun startSend(endpointTag: String, peer: TailscalePeerData) {
-        val files = sharedFiles
-        if (files.isEmpty()) return
-        sharedFiles = emptyList()
-        sendID = TaildropSendManager.send(endpointTag, peer.stableID, peer.displayName, files)
+        startTaildropSend(
+            files = sharedFiles,
+            clearFiles = { sharedFiles = emptyList() },
+            send = { files -> TaildropSendManager.send(endpointTag, peer.stableID, peer.displayName, files) },
+            onSent = { sendID = it },
+            onError = { errorMessage = it },
+        )
     }
 
     @OptIn(ExperimentalMaterial3Api::class)
@@ -405,5 +408,21 @@ class ShareActivity :
 
     companion object {
         private const val STATE_SEND_ID = "send_id"
+
+        internal fun startTaildropSend(
+            files: List<TaildropSendFile>,
+            clearFiles: () -> Unit,
+            send: (List<TaildropSendFile>) -> Long,
+            onSent: (Long) -> Unit,
+            onError: (String) -> Unit,
+        ) {
+            if (files.isEmpty()) return
+            clearFiles()
+            try {
+                onSent(send(files))
+            } catch (e: Exception) {
+                onError(e.message ?: e.toString())
+            }
+        }
     }
 }
