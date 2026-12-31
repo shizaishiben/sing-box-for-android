@@ -5,6 +5,7 @@ import android.content.Intent
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import androidx.core.content.ContextCompat
+import io.nekohasekai.libbox.USBDeviceDescriptor
 import io.nekohasekai.libbox.USBProviderHandler
 import io.nekohasekai.libbox.USBProviderSession
 import io.nekohasekai.libbox.USBURBRequest
@@ -19,22 +20,58 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 object USBIPManager {
     private val access = Any()
+    private val serviceStartLock = Any()
     private val sessions = HashMap<String, ServerSession>()
     private val endErrors = HashMap<String, String>()
     private val counter = AtomicInteger(0)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    @Volatile
     private var serviceStarted = false
+    private var serviceGeneration = 0L
 
     private val _state = MutableStateFlow(USBIPProviderState())
     val state: StateFlow<USBIPProviderState> = _state.asStateFlow()
 
-    private class ServerSession(val serverTag: String, val session: USBProviderSession) {
-        val bridges = HashMap<String, UsbDeviceBridge>()
+    internal interface ProviderSessionHandle {
+        fun attachDevice(descriptor: USBDeviceDescriptor)
+
+        fun detachDevice(deviceId: String)
+
+        fun sendURBResponse(response: USBURBResponse)
+
+        fun close()
+    }
+
+    internal interface DeviceBridgeHandle {
+        fun submit(request: USBURBRequest)
+
+        fun close()
+    }
+
+    private class LibboxProviderSessionHandle(private val delegate: USBProviderSession) : ProviderSessionHandle {
+        override fun attachDevice(descriptor: USBDeviceDescriptor) = delegate.attachDevice(descriptor)
+
+        override fun detachDevice(deviceId: String) = delegate.detachDevice(deviceId)
+
+        override fun sendURBResponse(response: USBURBResponse) = delegate.sendURBResponse(response)
+
+        override fun close() {
+            delegate.use { it.goClose() }
+        }
+    }
+
+    private class UsbDeviceBridgeHandle(private val delegate: UsbDeviceBridge) : DeviceBridgeHandle {
+        override fun submit(request: USBURBRequest) = delegate.submit(request)
+
+        override fun close() = delegate.close()
+    }
+
+    private class ServerSession(val serverTag: String, val session: ProviderSessionHandle) {
+        val bridges = HashMap<String, DeviceBridgeHandle>()
         val devices = HashMap<String, ProvidedDevice>()
 
         @Volatile
@@ -72,26 +109,103 @@ object USBIPManager {
     }
 
     fun onServiceDestroyed() {
-        serviceStarted = false
+        synchronized(access) {
+            serviceStarted = false
+            serviceGeneration++
+        }
+    }
+
+    fun onForegroundStartFailed(message: String) {
+        val closedSessions =
+            synchronized(access) {
+                serviceStarted = false
+                serviceGeneration++
+                val list =
+                    sessions.values.map { session ->
+                        session.closed = true
+                        endErrors[session.serverTag] = message
+                        val bridges = session.bridges.values.toList()
+                        session.bridges.clear()
+                        session.devices.clear()
+                        session.session to bridges
+                    }
+                sessions.clear()
+                list
+            }
+        publish()
+        if (closedSessions.isNotEmpty()) {
+            scope.launch {
+                for ((providerSession, bridges) in closedSessions) {
+                    for (bridge in bridges) bridge.close()
+                    runCatching { providerSession.close() }
+                }
+            }
+        }
+    }
+
+    internal fun isServiceStartedForTest(): Boolean = synchronized(access) { serviceStarted }
+
+    internal fun resetForTest() {
+        synchronized(access) {
+            sessions.values.forEach { it.closed = true }
+            sessions.clear()
+            endErrors.clear()
+            serviceStarted = false
+            serviceGeneration++
+        }
+        publish()
     }
 
     private fun attachInternal(context: Context, serverTag: String, device: UsbDevice) {
+        attachInternal(
+            serverTag = serverTag,
+            createDevice = { deviceId -> providedDevice(deviceId, serverTag, device) },
+            openProviderSession = { handler ->
+                LibboxProviderSessionHandle(
+                    checkNotNull(CommandTarget.useStandaloneClient { it.provideUSBDevices(handler) }),
+                )
+            },
+            startForegroundService = {
+                ContextCompat.startForegroundService(context, Intent(context, USBIPService::class.java))
+            },
+            openBridge = { deviceId, sendResponse ->
+                val manager = context.getSystemService(Context.USB_SERVICE) as UsbManager
+                val (bridge, descriptor) =
+                    UsbDeviceBridge.open(deviceId, serverTag, manager, device, sendResponse)
+                UsbDeviceBridgeHandle(bridge) to descriptor
+            },
+        )
+    }
+
+    internal fun attachInternal(
+        serverTag: String,
+        createDevice: (String) -> ProvidedDevice,
+        openProviderSession: (USBProviderHandler) -> ProviderSessionHandle,
+        startForegroundService: () -> Unit,
+        openBridge: (String, (USBURBResponse) -> Unit) -> Pair<DeviceBridgeHandle, USBDeviceDescriptor>,
+    ) {
         val deviceId = "dev-${counter.incrementAndGet()}"
         var session: ServerSession? = null
-        var bridgeToClose: UsbDeviceBridge? = null
+        var bridgeToClose: DeviceBridgeHandle? = null
         try {
-            val currentSession = ensureSession(serverTag)
+            val currentSession = acquireSessionAndRegisterDevice(serverTag, deviceId, createDevice(deviceId), openProviderSession)
             session = currentSession
-            synchronized(access) { currentSession.devices[deviceId] = providedDevice(deviceId, serverTag, device) }
             publish()
-            startServiceIfNeeded(context)
-            val manager = context.getSystemService(Context.USB_SERVICE) as UsbManager
-            val (bridge, descriptor) =
-                UsbDeviceBridge.open(deviceId, serverTag, manager, device) { response -> sendResponse(currentSession, response) }
+            val shouldContinue =
+                try {
+                    startServiceIfNeeded(currentSession, deviceId, startForegroundService)
+                } catch (e: Throwable) {
+                    rollbackFailedServiceStart(currentSession, deviceId, e.message ?: e.toString())
+                    return
+                }
+            if (!shouldContinue) {
+                return
+            }
+            val (bridge, descriptor) = openBridge(deviceId) { response -> sendResponse(currentSession, response) }
             bridgeToClose = bridge
             val kept =
                 synchronized(access) {
-                    if (currentSession.devices.containsKey(deviceId)) {
+                    if (!currentSession.closed && currentSession.devices.containsKey(deviceId)) {
                         currentSession.bridges[deviceId] = bridge
                         true
                     } else {
@@ -112,8 +226,56 @@ object USBIPManager {
                 }
                 openedBridge.close()
             }
-            markError(serverTag, deviceId, e.message ?: "attach failed")
+            markError(session, serverTag, deviceId, e.message ?: "attach failed")
         }
+    }
+
+    private fun acquireSessionAndRegisterDevice(
+        serverTag: String,
+        deviceId: String,
+        device: ProvidedDevice,
+        openProviderSession: (USBProviderHandler) -> ProviderSessionHandle,
+    ): ServerSession {
+        while (true) {
+            val candidate = ensureSession(serverTag, openProviderSession)
+            val registered =
+                synchronized(access) {
+                    if (!candidate.closed && sessions[serverTag] === candidate) {
+                        candidate.devices[deviceId] = device
+                        true
+                    } else {
+                        false
+                    }
+                }
+            if (registered) {
+                return candidate
+            }
+        }
+    }
+
+    private fun rollbackFailedServiceStart(session: ServerSession, deviceId: String, message: String) {
+        val sessionToClose =
+            synchronized(access) {
+                session.devices.remove(deviceId)
+                endErrors[session.serverTag] = message
+                if (!session.closed && session.devices.isEmpty()) {
+                    session.closed = true
+                    if (sessions[session.serverTag] === session) {
+                        sessions.remove(session.serverTag)
+                    }
+                    if (sessions.isEmpty()) {
+                        serviceStarted = false
+                        serviceGeneration++
+                    }
+                    session.session
+                } else {
+                    null
+                }
+            }
+        if (sessionToClose != null) {
+            closeProviderSession(sessionToClose)
+        }
+        publish()
     }
 
     private fun detachInternal(deviceId: String) {
@@ -130,16 +292,22 @@ object USBIPManager {
 
     // The libbox session is opened outside the lock: provideUSBDevices dials the daemon
     // and would otherwise block URB dispatch for already-open sessions.
-    private fun ensureSession(serverTag: String): ServerSession {
+    private fun ensureSession(
+        serverTag: String,
+        openProviderSession: (USBProviderHandler) -> ProviderSessionHandle,
+    ): ServerSession {
         synchronized(access) { sessions[serverTag]?.let { return it } }
-        val libboxSession = checkNotNull(CommandTarget.useStandaloneClient { it.provideUSBDevices(handler(serverTag)) })
+        val sessionRef = AtomicReference<ServerSession?>(null)
+        val providerSession = openProviderSession(handler(serverTag, sessionRef))
         synchronized(access) {
             sessions[serverTag]?.let {
-                closeProviderSession(libboxSession)
+                closeProviderSession(providerSession)
                 return it
             }
-            val session = ServerSession(serverTag, libboxSession)
+            val session = ServerSession(serverTag, providerSession)
+            sessionRef.set(session)
             sessions[serverTag] = session
+            endErrors.remove(serverTag)
             return session
         }
     }
@@ -154,14 +322,29 @@ object USBIPManager {
         usbDeviceName = device.deviceName,
     )
 
-    private fun handler(serverTag: String): USBProviderHandler = object : USBProviderHandler {
-        override fun onReady(deviceID: String, busID: String) = onDeviceReady(serverTag, deviceID, busID)
+    private fun handler(
+        serverTag: String,
+        sessionRef: AtomicReference<ServerSession?>,
+    ): USBProviderHandler = object : USBProviderHandler {
+        override fun onReady(deviceID: String, busID: String) = onDeviceReady(serverTag, sessionRef, deviceID, busID)
 
-        override fun onURBRequest(request: USBURBRequest) = dispatchUrb(serverTag, request)
+        override fun onURBRequest(request: USBURBRequest) = dispatchUrb(serverTag, sessionRef, request)
 
         override fun onAbort(deviceID: String, endpoint: Int) {}
 
-        override fun onError(deviceID: String, message: String) = onProviderError(serverTag, deviceID, message)
+        override fun onError(deviceID: String, message: String) = onProviderError(serverTag, sessionRef, deviceID, message)
+    }
+
+    private fun currentActiveSessionLocked(
+        serverTag: String,
+        sessionRef: AtomicReference<ServerSession?>,
+    ): ServerSession? {
+        val expected = sessionRef.get() ?: return null
+        val current = sessions[serverTag]
+        if (current !== expected || current.closed) {
+            return null
+        }
+        return current
     }
 
     private fun sendResponse(session: ServerSession, response: USBURBResponse) {
@@ -169,32 +352,67 @@ object USBIPManager {
         runCatching { session.session.sendURBResponse(response) }
     }
 
-    private fun dispatchUrb(serverTag: String, request: USBURBRequest) {
-        val bridge = synchronized(access) { sessions[serverTag]?.bridges?.get(request.deviceID) } ?: return
+    private fun dispatchUrb(
+        serverTag: String,
+        sessionRef: AtomicReference<ServerSession?>,
+        request: USBURBRequest,
+    ) {
+        val bridge =
+            synchronized(access) {
+                currentActiveSessionLocked(serverTag, sessionRef)?.bridges?.get(request.deviceID)
+            } ?: return
         bridge.submit(request)
     }
 
-    private fun onDeviceReady(serverTag: String, deviceId: String, busId: String) {
-        synchronized(access) {
-            val session = sessions[serverTag] ?: return@synchronized
-            val device = session.devices[deviceId] ?: return@synchronized
-            session.devices[deviceId] = device.copy(state = ProvidedDeviceState.READY, busId = busId, error = null)
+    private fun onDeviceReady(
+        serverTag: String,
+        sessionRef: AtomicReference<ServerSession?>,
+        deviceId: String,
+        busId: String,
+    ) {
+        val updated =
+            synchronized(access) {
+                val session = currentActiveSessionLocked(serverTag, sessionRef) ?: return@synchronized false
+                val device = session.devices[deviceId] ?: return@synchronized false
+                session.devices[deviceId] = device.copy(state = ProvidedDeviceState.READY, busId = busId, error = null)
+                endErrors.remove(serverTag)
+                true
+            }
+        if (updated) {
+            publish()
         }
-        publish()
     }
 
-    private fun onProviderError(serverTag: String, deviceId: String, message: String) {
-        val session = synchronized(access) { sessions[serverTag] } ?: return
-        if (session.closed) return
+    private fun onProviderError(
+        serverTag: String,
+        sessionRef: AtomicReference<ServerSession?>,
+        deviceId: String,
+        message: String,
+    ) {
         if (deviceId.isNotEmpty()) {
-            markError(serverTag, deviceId, message)
-            val bridge = synchronized(access) { session.bridges.remove(deviceId) }
+            var handled = false
+            val bridge =
+                synchronized(access) {
+                    val session = currentActiveSessionLocked(serverTag, sessionRef) ?: return@synchronized null
+                    handled = true
+                    val device = session.devices[deviceId]
+                    if (device != null) {
+                        session.devices[deviceId] = device.copy(state = ProvidedDeviceState.ERROR, error = message)
+                    } else {
+                        endErrors[serverTag] = message
+                    }
+                    session.bridges.remove(deviceId)
+                }
+            if (!handled) return
             bridge?.close()
+            publish()
             return
         }
-        session.closed = true
-        val bridges =
+        val detached =
             synchronized(access) {
+                val session = currentActiveSessionLocked(serverTag, sessionRef) ?: return@synchronized null
+                session.closed = true
+                sessions.remove(serverTag)
                 endErrors[serverTag] = message
                 session.devices.keys.forEach { id ->
                     val device = session.devices.getValue(id)
@@ -202,35 +420,45 @@ object USBIPManager {
                         session.devices[id] = device.copy(state = ProvidedDeviceState.ERROR, error = message)
                     }
                 }
-                session.bridges.values.toList().also { session.bridges.clear() }
-            }
-        for (bridge in bridges) bridge.close()
-        closeProviderSession(session.session)
-        synchronized(access) { sessions.remove(serverTag) }
+                val bridges = session.bridges.values.toList()
+                session.bridges.clear()
+                session.session to bridges
+            } ?: return
+        for (bridge in detached.second) bridge.close()
+        closeProviderSession(detached.first)
         publish()
         stopServiceIfIdle()
     }
 
-    private fun markError(serverTag: String, deviceId: String, message: String) {
-        synchronized(access) {
-            val session = sessions[serverTag]
-            val device = session?.devices?.get(deviceId)
-            if (session != null && device != null) {
-                session.devices[deviceId] = device.copy(state = ProvidedDeviceState.ERROR, error = message)
-            } else {
-                endErrors[serverTag] = message
+    private fun markError(session: ServerSession?, serverTag: String, deviceId: String, message: String) {
+        val updated =
+            synchronized(access) {
+                if (session != null && (session.closed || sessions[serverTag] !== session)) {
+                    return@synchronized false
+                }
+                val current = sessions[serverTag]
+                val device = current?.devices?.get(deviceId)
+                if (current != null && device != null) {
+                    current.devices[deviceId] = device.copy(state = ProvidedDeviceState.ERROR, error = message)
+                } else {
+                    endErrors[serverTag] = message
+                }
+                true
             }
+        if (updated) {
+            publish()
         }
-        publish()
     }
 
     private fun closeSessionIfEmpty(session: ServerSession) {
         val empty =
             synchronized(access) {
-                if (session.devices.isEmpty()) {
+                if (!session.closed && session.devices.isEmpty()) {
                     session.closed = true
-                    sessions.remove(session.serverTag)
-                    endErrors.remove(session.serverTag)
+                    if (sessions[session.serverTag] === session) {
+                        sessions.remove(session.serverTag)
+                        endErrors.remove(session.serverTag)
+                    }
                     true
                 } else {
                     false
@@ -243,10 +471,10 @@ object USBIPManager {
         }
     }
 
-    private fun closeProviderSession(session: USBProviderSession) {
+    private fun closeProviderSession(session: ProviderSessionHandle) {
         scope.launch {
             runCatching {
-                session.use { it.goClose() }
+                session.close()
             }
         }
     }
@@ -262,14 +490,38 @@ object USBIPManager {
         _state.value = snapshot
     }
 
-    private fun startServiceIfNeeded(context: Context) {
-        if (serviceStarted) return
-        serviceStarted = true
-        ContextCompat.startForegroundService(context, Intent(context, USBIPService::class.java))
+    private fun startServiceIfNeeded(
+        session: ServerSession,
+        deviceId: String,
+        startForegroundService: () -> Unit,
+    ): Boolean {
+        synchronized(serviceStartLock) {
+            val startGen =
+                synchronized(access) {
+                    if (session.closed || !session.devices.containsKey(deviceId)) {
+                        return false
+                    }
+                    if (serviceStarted) {
+                        return true
+                    }
+                    serviceGeneration
+                }
+            startForegroundService()
+            synchronized(access) {
+                if (serviceGeneration == startGen && !session.closed && session.devices.containsKey(deviceId)) {
+                    serviceStarted = true
+                }
+                return !session.closed && session.devices.containsKey(deviceId)
+            }
+        }
     }
 
     private fun stopServiceIfIdle() {
-        val idle = synchronized(access) { sessions.isEmpty() }
-        if (idle) serviceStarted = false
+        synchronized(access) {
+            if (sessions.isEmpty()) {
+                serviceStarted = false
+                serviceGeneration++
+            }
+        }
     }
 }

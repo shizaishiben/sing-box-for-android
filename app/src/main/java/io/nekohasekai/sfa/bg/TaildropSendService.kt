@@ -8,6 +8,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import io.nekohasekai.sfa.Application
@@ -34,27 +35,37 @@ class TaildropSendService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        createChannel()
-        ServiceCompat.startForeground(
-            this,
-            NOTIFICATION_ID,
-            buildNotification(activeSessions()),
-            foregroundServiceType(),
-        )
-        if (collectJob == null) {
-            collectJob =
-                scope.launch {
-                    TaildropSendManager.sessions.collect {
-                        val active = activeSessions()
-                        if (active.isEmpty()) {
-                            stopSelf()
-                        } else {
-                            Application.notificationManager.notify(NOTIFICATION_ID, buildNotification(active))
+        return ForegroundServicePromotion.startOrAbort(
+            promote = {
+                createChannel()
+                ServiceCompat.startForeground(
+                    this,
+                    NOTIFICATION_ID,
+                    buildNotification(activeSessions()),
+                    foregroundServiceType(),
+                )
+            },
+            onFailure = { e ->
+                Log.e(TAG, "Failed to promote Taildrop send service to foreground", e)
+                TaildropSendManager.failActive(e.message ?: e.toString())
+            },
+            stopSelf = ::stopSelf,
+        ) {
+            if (collectJob == null) {
+                collectJob =
+                    scope.launch {
+                        TaildropSendManager.sessions.collect {
+                            val active = activeSessions()
+                            if (active.isEmpty()) {
+                                stopSelf()
+                            } else {
+                                Application.notificationManager.notify(NOTIFICATION_ID, buildNotification(active))
+                            }
                         }
                     }
-                }
+            }
+            START_NOT_STICKY
         }
-        return START_NOT_STICKY
     }
 
     private fun activeSessions(): List<TaildropSendState> = TaildropSendManager.sessions.value.filter { !it.finished }
@@ -129,6 +140,7 @@ class TaildropSendService : Service() {
     }
 
     companion object {
+        private const val TAG = "TaildropSendService"
         const val ACTION_STOP = "io.nekohasekai.sfa.action.TAILDROP_SEND_STOP"
         private const val NOTIFICATION_ID = 3
         private const val NOTIFICATION_CHANNEL = "taildrop"

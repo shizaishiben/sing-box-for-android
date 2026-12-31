@@ -13,6 +13,7 @@ import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.os.Build
 import android.os.IBinder
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -51,30 +52,40 @@ class USBIPService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        createChannel()
-        val initialDeviceCount = USBIPManager.state.value.devices.size
-        ServiceCompat.startForeground(
-            this,
-            NOTIFICATION_ID,
-            buildNotification(initialDeviceCount),
-            foregroundServiceType(),
-        )
-        lastNotifiedDeviceCount = initialDeviceCount
-        registerDetachReceiver()
-        if (collectJob == null) {
-            collectJob =
-                scope.launch {
-                    USBIPManager.state.collect { state ->
-                        if (state.devices.isEmpty()) {
-                            stopSelf()
-                        } else if (state.devices.size != lastNotifiedDeviceCount) {
-                            lastNotifiedDeviceCount = state.devices.size
-                            Application.notificationManager.notify(NOTIFICATION_ID, buildNotification(state.devices.size))
+        return ForegroundServicePromotion.startOrAbort(
+            promote = {
+                createChannel()
+                val initialDeviceCount = USBIPManager.state.value.devices.size
+                ServiceCompat.startForeground(
+                    this,
+                    NOTIFICATION_ID,
+                    buildNotification(initialDeviceCount),
+                    foregroundServiceType(),
+                )
+                lastNotifiedDeviceCount = initialDeviceCount
+            },
+            onFailure = { e ->
+                Log.e(TAG, "Failed to promote USB/IP service to foreground", e)
+                USBIPManager.onForegroundStartFailed(e.message ?: e.toString())
+            },
+            stopSelf = ::stopSelf,
+        ) {
+            registerDetachReceiver()
+            if (collectJob == null) {
+                collectJob =
+                    scope.launch {
+                        USBIPManager.state.collect { state ->
+                            if (state.devices.isEmpty()) {
+                                stopSelf()
+                            } else if (state.devices.size != lastNotifiedDeviceCount) {
+                                lastNotifiedDeviceCount = state.devices.size
+                                Application.notificationManager.notify(NOTIFICATION_ID, buildNotification(state.devices.size))
+                            }
                         }
                     }
-                }
+            }
+            START_STICKY
         }
-        return START_STICKY
     }
 
     private fun registerDetachReceiver() {
@@ -140,6 +151,7 @@ class USBIPService : Service() {
     }
 
     companion object {
+        private const val TAG = "USBIPService"
         const val ACTION_STOP = "io.nekohasekai.sfa.action.USBIP_STOP"
         private const val NOTIFICATION_ID = 2
         private const val NOTIFICATION_CHANNEL = "usbip"

@@ -31,12 +31,15 @@ import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.InputStream
+import java.util.concurrent.atomic.AtomicBoolean
 
 class TaildropSendFile(
     val name: String,
     val size: Long,
     private val input: InputStream,
 ) {
+    private val closed = AtomicBoolean(false)
+
     fun readChunk(maxBytes: Int): ByteArray {
         val buffer = ByteArray(maxBytes)
         val count = input.read(buffer)
@@ -48,7 +51,9 @@ class TaildropSendFile(
     }
 
     fun close() {
-        runCatching { input.close() }
+        if (closed.compareAndSet(false, true)) {
+            runCatching { input.close() }
+        }
     }
 }
 
@@ -104,20 +109,44 @@ object TaildropSendManager {
         return TaildropSendFile(name, bytes.size.toLong(), ByteArrayInputStream(bytes))
     }
 
-    fun send(endpointTag: String, peerStableID: String, peerName: String, files: List<TaildropSendFile>): Long {
+    fun send(endpointTag: String, peerStableID: String, peerName: String, files: List<TaildropSendFile>): Long = sendInternal(
+        endpointTag = endpointTag,
+        peerStableID = peerStableID,
+        peerName = peerName,
+        files = files,
+        startForegroundService = {
+            ContextCompat.startForegroundService(
+                Application.application,
+                Intent(Application.application, TaildropSendService::class.java),
+            )
+        },
+        runTask = { id -> runSession(id, endpointTag, peerStableID, files) },
+    )
+
+    internal fun sendInternal(
+        endpointTag: String,
+        peerStableID: String,
+        peerName: String,
+        files: List<TaildropSendFile>,
+        startForegroundService: () -> Unit,
+        runTask: suspend (Long) -> Unit,
+        startJob: Boolean = true,
+    ): Long {
         if (files.isEmpty()) return -1L
         val id: Long
         val job: Job
         synchronized(access) {
             id = ++nextID
             job = scope.launch(start = CoroutineStart.LAZY) {
-                runSession(id, endpointTag, peerStableID, files)
+                runTask(id)
+            }
+            job.invokeOnCompletion {
+                synchronized(access) { jobs.remove(id) }
+                scope.launch {
+                    files.forEach { it.close() }
+                }
             }
             jobs[id] = job
-        }
-        job.invokeOnCompletion {
-            synchronized(access) { jobs.remove(id) }
-            files.forEach { it.close() }
         }
         _sessions.update { sessions ->
             sessions + TaildropSendState(
@@ -128,15 +157,14 @@ object TaildropSendManager {
             )
         }
         try {
-            ContextCompat.startForegroundService(
-                Application.application,
-                Intent(Application.application, TaildropSendService::class.java),
-            )
+            startForegroundService()
         } catch (e: Exception) {
             cancel(id)
             throw e
         }
-        job.start()
+        if (startJob) {
+            job.start()
+        }
         return id
     }
 
@@ -151,6 +179,30 @@ object TaildropSendManager {
             if (!session.finished) {
                 cancel(session.id)
             }
+        }
+    }
+
+    fun failActive(message: String) {
+        val activeIds: Set<Long>
+        val jobsToCancel: List<Job>
+        synchronized(access) {
+            val activeEntries = _sessions.value.filter { !it.finished }.map { it.id }
+            activeIds = activeEntries.toSet()
+            jobsToCancel = activeEntries.mapNotNull { jobs.remove(it) }
+        }
+        if (activeIds.isNotEmpty()) {
+            _sessions.update { sessions ->
+                sessions.map { session ->
+                    if (session.id in activeIds && !session.finished) {
+                        session.copy(finished = true, errorMessage = message)
+                    } else {
+                        session
+                    }
+                }
+            }
+        }
+        for (job in jobsToCancel) {
+            job.cancel()
         }
     }
 
@@ -188,14 +240,24 @@ object TaildropSendManager {
                     }
                 },
             )
-            updateSession(id) { copy(finished = true) }
+            markSessionFinished(id, null)
         } catch (e: Exception) {
             if (e is CancellationException) {
                 currentCoroutineContext().ensureActive()
             }
-            updateSession(id) { copy(finished = true, errorMessage = e.message ?: e.toString()) }
+            markSessionFinished(id, e.message ?: e.toString())
         } finally {
             client?.use { runCatching { it.disconnect() } }
+        }
+    }
+
+    internal fun markSessionFinished(id: Long, errorMessage: String?) {
+        updateSession(id) {
+            if (finished) {
+                this
+            } else {
+                copy(finished = true, errorMessage = errorMessage)
+            }
         }
     }
 
