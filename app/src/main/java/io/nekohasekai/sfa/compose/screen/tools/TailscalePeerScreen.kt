@@ -69,7 +69,10 @@ import io.nekohasekai.sfa.compose.base.GlobalEventBus
 import io.nekohasekai.sfa.compose.base.UiEvent
 import io.nekohasekai.sfa.compose.topbar.LocalScaffoldPadding
 import io.nekohasekai.sfa.compose.topbar.OverrideTopBar
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -142,17 +145,20 @@ fun TailscalePeerScreen(
             return
         }
         scope.launch {
-            try {
-                val files = try {
-                    withContext(Dispatchers.IO) { TaildropSendManager.openURIs(uris) }
-                } finally {
-                    releasePermissions()
-                }
-                TaildropSendManager.send(endpointTag, peer.stableID, peer.displayName, files)
-                navController.navigate("tools/tailscale/${Uri.encode(endpointTag)}/taildrop")
-            } catch (e: Exception) {
-                GlobalEventBus.emit(UiEvent.ErrorMessage(e.message ?: e.toString()))
-            }
+            openAndSendTaildropFiles(
+                openFiles = { TaildropSendManager.openURIs(uris) },
+                closeFile = { it.close() },
+                releasePermissions = releasePermissions,
+                sendFiles = { files ->
+                    TaildropSendManager.send(endpointTag, peer.stableID, peer.displayName, files)
+                },
+                onSent = {
+                    navController.navigate("tools/tailscale/${Uri.encode(endpointTag)}/taildrop")
+                },
+                onError = { message ->
+                    GlobalEventBus.emit(UiEvent.ErrorMessage(message))
+                },
+            )
         }
     }
 
@@ -560,5 +566,40 @@ private fun TaildropSendZone(
             color = color,
             textAlign = TextAlign.Center,
         )
+    }
+}
+
+internal suspend fun <T> openAndSendTaildropFiles(
+    openFiles: () -> List<T>,
+    closeFile: (T) -> Unit,
+    releasePermissions: () -> Unit,
+    sendFiles: (List<T>) -> Unit,
+    onSent: () -> Unit,
+    onError: suspend (String) -> Unit,
+    ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+) {
+    var openedFiles = emptyList<T>()
+    try {
+        try {
+            withContext(ioDispatcher) {
+                openedFiles = openFiles()
+            }
+        } finally {
+            releasePermissions()
+        }
+        val filesToSend = openedFiles
+        openedFiles = emptyList()
+        sendFiles(filesToSend)
+        onSent()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        onError(e.message ?: e.toString())
+    } finally {
+        if (openedFiles.isNotEmpty()) {
+            withContext(NonCancellable + ioDispatcher) {
+                openedFiles.forEach { runCatching { closeFile(it) } }
+            }
+        }
     }
 }
